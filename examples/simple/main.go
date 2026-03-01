@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/walterschell/streamdeckmanager"
+	"github.com/walterschell/streamdeckmanager/devices"
+	"github.com/walterschell/streamdeckmanager/korrybutton"
+	"github.com/walterschell/streamdeckmanager/touchbar"
 	"github.com/walterschell/streamdeckmanager/touchbar/textsegment"
 )
 
@@ -42,7 +45,7 @@ func main() {
 		// Reset signal handling each iteration so we can block on device discovery
 		signal.Reset(syscall.SIGINT, syscall.SIGTERM)
 
-		sd, err := streamdeckmanager.OpenFirstStreamDeckPlus()
+		sd, err := devices.OpenFirstStreamDeckPlus()
 		if err != nil {
 			slog.Error("Failed to open Stream Deck Plus", "error", err)
 			time.Sleep(5 * time.Second)
@@ -56,12 +59,12 @@ func main() {
 
 		// --- BATT (power) button on key 0 ---
 		powerStateManager := &buttonStateManager{}
-		powerButton, err := streamdeckmanager.NewTextKorryButton(
+		powerButton, err := korrybutton.NewTextKorryButton(
 			"BATT",
 			powerStateManager.ToggleState,
-			streamdeckmanager.WithOutlineColor(color.RGBA{R: 0, G: 0, B: 255, A: 255}),
-			streamdeckmanager.WithOutlineWidth(10),
-			streamdeckmanager.WithMargin(5),
+			korrybutton.WithOutlineColor(color.RGBA{R: 0, G: 0, B: 255, A: 255}),
+			korrybutton.WithOutlineWidth(10),
+			korrybutton.WithMargin(5),
 		)
 		if err != nil {
 			slog.Error("Failed to create BATT button", "error", err)
@@ -78,11 +81,11 @@ func main() {
 
 		// --- FUEL button on key 1 ---
 		fuelStateManager := &buttonStateManager{}
-		fuelButton, err := streamdeckmanager.NewTextKorryButton(
+		fuelButton, err := korrybutton.NewTextKorryButton(
 			"FUEL",
 			fuelStateManager.ToggleState,
-			streamdeckmanager.WithOutlineColor(color.RGBA{R: 0, G: 0, B: 255, A: 255}),
-			streamdeckmanager.WithOutlineWidth(10),
+			korrybutton.WithOutlineColor(color.RGBA{R: 0, G: 0, B: 255, A: 255}),
+			korrybutton.WithOutlineWidth(10),
 		)
 		if err != nil {
 			slog.Error("Failed to create FUEL button", "error", err)
@@ -110,13 +113,22 @@ func main() {
 		})
 
 		// --- Touchbar: status text segment spanning the full bar ---
-		barDims := streamdeckmanager.StreamDeckPlusDescription.TouchBarDimensions
+		barDims := devices.StreamDeckPlusDescription.TouchBarDimensions
+		tb := touchbar.New(
+			touchbar.WithExpectedScreenDimensions(*barDims),
+		)
+		manager.SetScreenTouchBar(tb)
+
+		segment, err := tb.AddSegment(0, 0, barDims.Width, barDims.Height)
+		if err != nil {
+			slog.Error("Failed to add touchbar segment", "error", err)
+			return
+		}
 		statusSegment := textsegment.NewTextSegment(
-			0, 0, barDims.Width, barDims.Height,
+			segment,
 			textsegment.WithBackgroundColor(color.RGBA{R: 0xff, G: 0, B: 0, A: 0xff}),
 			textsegment.WithTextColor(color.White),
 		)
-		statusSegment.SetStreamDeck(sd)
 		statusSegment.SetText("SIMPLE EXAMPLE")
 
 		// Wait for disconnect or shutdown signal

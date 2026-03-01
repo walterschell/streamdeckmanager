@@ -3,31 +3,44 @@ package streamdeckmanager
 import (
 	"bytes"
 	"image"
+	"image/color"
 	"image/jpeg"
 )
 
 type JpegImage interface {
+	image.Image
 	JPEG() []byte
-	DimX() int
-	DimY() int
+	Width() int
+	Height() int
 }
 
 type JpegImageImpl struct {
+	img  image.Image
 	data []byte
-	dimX int
-	dimY int
 }
 
 func (j *JpegImageImpl) JPEG() []byte {
 	return j.data
 }
 
-func (j *JpegImageImpl) DimX() int {
-	return j.dimX
+func (j *JpegImageImpl) Width() int {
+	return j.img.Bounds().Dx()
 }
 
-func (j *JpegImageImpl) DimY() int {
-	return j.dimY
+func (j *JpegImageImpl) Height() int {
+	return j.img.Bounds().Dy()
+}
+
+func (j *JpegImageImpl) ColorModel() color.Model {
+	return j.img.ColorModel()
+}
+
+func (j *JpegImageImpl) Bounds() image.Rectangle {
+	return j.img.Bounds()
+}
+
+func (j *JpegImageImpl) At(x, y int) color.Color {
+	return j.img.At(x, y)
 }
 
 func NewJpegImage(img image.Image) (JpegImage, error) {
@@ -39,8 +52,7 @@ func NewJpegImage(img image.Image) (JpegImage, error) {
 	}
 	imageBytes := buf.Bytes()
 	return &JpegImageImpl{
+		img:  img,
 		data: imageBytes,
-		dimX: img.Bounds().Dx(),
-		dimY: img.Bounds().Dy(),
 	}, nil
 }

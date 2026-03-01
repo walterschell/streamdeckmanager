@@ -14,12 +14,12 @@ type State string
 
 const (
 	Inactive     State = "Inactive"
-	Activating         = "Activating"
-	Operational        = "Operational"
+	Activating   State = "Activating"
+	Operational  State = "Operational"
 	Unknown      State = "Unknown"
-	Warning            = "Warning"
-	Error              = "Error"
-	Deactivating       = "Deactivating"
+	Warning      State = "Warning"
+	Error        State = "Error"
+	Deactivating State = "Deactivating"
 )
 
 type Svg interface {
@@ -187,6 +187,9 @@ func (sb *SvgButton) SetUnderlyingButtonScreen(screen streamdeckmanager.ButtonSc
 	sb.screenLock.Lock()
 	defer sb.screenLock.Unlock()
 	sb.screen = screen
+	if screen == nil {
+		return
+	}
 	dimensions := screen.GetDimensions()
 	if sb.options.ScreenDimensions == nil ||
 		sb.options.ScreenDimensions.Width != dimensions.Width ||
@@ -208,7 +211,9 @@ func (sb *SvgButton) SetUnderlyingButtonScreen(screen streamdeckmanager.ButtonSc
 		slog.Error("no underlying jpg image cached for current state", "current_state", currentState)
 		return
 	}
-	screen.SetImage(jpgImg)
+	if err := screen.SetImage(jpgImg); err != nil {
+		slog.Error("failed to set initial button image", "current_state", currentState, "error", err)
+	}
 }
 
 func (sb *SvgButton) HandleButtonPress() {

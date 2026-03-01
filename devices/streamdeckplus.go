@@ -1,13 +1,15 @@
-package streamdeckmanager
+package devices
 
 import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"image"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 
+	"github.com/walterschell/streamdeckmanager"
 	"rafaelmartins.com/p/usbhid"
 )
 
@@ -15,20 +17,21 @@ var StreamDeckPlusDeviceType = DeviceType{
 	USBVendorId:  ELGATO_VENDOR_ID,
 	USBProductId: 0x0084,
 }
+
 var StreamDeckPlusDescription = StreamDeckDescription{
 	Type:        StreamDeckPlusDeviceType,
 	ProductName: "Stream Deck Plus",
 	NumButtons:  8,
-	ButtonDimensions: ScreenDimensions{
+	ButtonDimensions: streamdeckmanager.ScreenDimensions{
 		Width:  120,
 		Height: 120,
 	},
 	NumDials: 4,
-	TouchBarDimensions: &ScreenDimensions{
+	TouchBarDimensions: &streamdeckmanager.ScreenDimensions{
 		Width:  800,
 		Height: 100,
 	},
-	Opener: func(d *usbhid.Device) (StreamDeck, error) { return NewStreamDeckPlus(d) },
+	Opener: func(d *usbhid.Device) (streamdeckmanager.StreamDeck, error) { return NewStreamDeckPlus(d) },
 }
 
 func init() {
@@ -36,12 +39,12 @@ func init() {
 }
 
 type StreamDeckPlus struct {
-	Device           *usbhid.Device
+	device           *usbhid.Device
 	deviceLock       sync.Mutex
 	buttonStates     [8]bool
 	dialButtonStates [4]bool
 	donech           chan struct{}
-	callbacks        atomic.Pointer[StreamDeckCallbacks]
+	callbacks        atomic.Pointer[streamdeckmanager.StreamDeckCallbacks]
 }
 
 func NewStreamDeckPlus(device *usbhid.Device) (*StreamDeckPlus, error) {
@@ -50,7 +53,7 @@ func NewStreamDeckPlus(device *usbhid.Device) (*StreamDeckPlus, error) {
 		return nil, fmt.Errorf("could not open %s: %w", device.Path(), err)
 	}
 	result := &StreamDeckPlus{
-		Device: device,
+		device: device,
 		donech: make(chan struct{}),
 	}
 	go result.recvLoop()
@@ -61,8 +64,8 @@ func NewStreamDeckPlus(device *usbhid.Device) (*StreamDeckPlus, error) {
 func (s *StreamDeckPlus) recvLoop() {
 	slog.Info("Starting input report reader")
 	for {
-		reportId, reportContent, err := s.Device.GetInputReport()
-		//slog.Info("Input Report", "ReportID", reportId, "Content", reportContent)
+		reportId, reportContent, err := s.device.GetInputReport()
+		// slog.Info("Input Report", "ReportID", reportId, "Content", reportContent)
 		if err != nil {
 			slog.Error("Failed to get input report", "error", err)
 			close(s.donech)
@@ -114,7 +117,7 @@ func (s *StreamDeckPlus) recvLoop() {
 					if amount != 0 {
 						slog.Debug("Dial state changed", "Dial", i, "Amount", amount)
 						if callbacks.DialRotation != nil {
-							callbacks.DialRotation(i, amount)
+							callbacks.DialRotation(i, int(amount))
 						}
 					}
 				}
@@ -166,45 +169,46 @@ func (s *StreamDeckPlus) Done() <-chan struct{} {
 	return s.donech
 }
 
-const streamdeck_plus_IMG_PACKET_LEN = 1024 // Max size for a data packet when setting images
-// const streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE = streamdeck_plus_IMG_PACKET_LEN - 8
-const streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE = streamdeck_plus_IMG_PACKET_LEN - 8
-const streamdeck_plus_BAR_IMAGE_PAYLOAD_SIZE = streamdeck_plus_IMG_PACKET_LEN - 16
+const (
+	imgPacketLen        = 1024 // Max size for a data packet when setting images
+	keyImagePayloadSize = imgPacketLen - 8
+	barImagePayloadSize = imgPacketLen - 16
+)
 
 type setKeyImageMessage struct {
 	KeyIndex   uint8
 	IsLast     bool
 	ByteCount  uint16
 	PageNumber uint16
-	Payload    [streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE]byte
+	Payload    [keyImagePayloadSize]byte
 }
 
 func (m *setKeyImageMessage) EncodeBinary() []byte {
-	if m.ByteCount > streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE {
-		panic("invalid ")
+	if m.ByteCount > keyImagePayloadSize {
+		panic("internal bug")
 	}
 	out := &bytes.Buffer{}
-	out.Grow(streamdeck_plus_IMG_PACKET_LEN)
+	out.Grow(imgPacketLen)
 	out.WriteByte(0x02)
 	out.WriteByte(0x07)
 	out.WriteByte(m.KeyIndex)
-	IsLastByte := 0x00
+	isLastByte := byte(0x00)
 	if m.IsLast {
-		IsLastByte = 0x01
+		isLastByte = 0x01
 	}
-	out.WriteByte(byte(IsLastByte))
+	out.WriteByte(isLastByte)
 	binary.Write(out, binary.LittleEndian, m.ByteCount)
 	binary.Write(out, binary.LittleEndian, m.PageNumber)
 	out.Write(m.Payload[:])
 	return out.Bytes()
 }
 
-func SplitImage(keyIndex int, img JpegImage) []setKeyImageMessage {
+func splitImage(keyIndex int, img streamdeckmanager.JpegImage) []setKeyImageMessage {
 	remaining := img.JPEG()
-	numMessages := (len(remaining) + streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE - 1) / streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE
+	numMessages := (len(remaining) + keyImagePayloadSize - 1) / keyImagePayloadSize
 	messages := make([]setKeyImageMessage, numMessages)
 	for i := range numMessages {
-		messageSize := streamdeck_plus_KEY_IMAGE_PAYLOAD_SIZE
+		messageSize := keyImagePayloadSize
 		isLast := false
 		if i == (numMessages - 1) {
 			messageSize = len(remaining)
@@ -219,9 +223,8 @@ func SplitImage(keyIndex int, img JpegImage) []setKeyImageMessage {
 		copy(messages[i].Payload[:], remaining[:messageSize])
 		remaining = remaining[messageSize:]
 	}
-	slog.Debug("Split message", "num_message", numMessages, "key_index", keyIndex, "height", img.DimY(), "width", img.DimX())
+	slog.Debug("Split message", "num_message", numMessages, "key_index", keyIndex, "height", img.Height(), "width", img.Width())
 	return messages
-
 }
 
 type setBarSegmentMessage struct {
@@ -232,12 +235,12 @@ type setBarSegmentMessage struct {
 	IsLast      bool
 	PageNumber  uint16
 	PayloadSize uint16
-	Payload     [streamdeck_plus_BAR_IMAGE_PAYLOAD_SIZE]byte
+	Payload     [barImagePayloadSize]byte
 }
 
 func (m *setBarSegmentMessage) EncodeBinary() []byte {
 	result := &bytes.Buffer{}
-	result.Grow(streamdeck_plus_IMG_PACKET_LEN)
+	result.Grow(imgPacketLen)
 	result.WriteByte(0x02)
 	result.WriteByte(0x0c)
 	binary.Write(result, binary.LittleEndian, m.X)
@@ -256,15 +259,15 @@ func (m *setBarSegmentMessage) EncodeBinary() []byte {
 	return result.Bytes()
 }
 
-func splitBarImage(x, y int, img JpegImage) []setBarSegmentMessage {
+func splitBarImage(x, y int, img streamdeckmanager.JpegImage) []setBarSegmentMessage {
 	remaining := img.JPEG()
-	width := uint16(img.DimX())
-	height := uint16(img.DimY())
-	numMessages := (len(remaining) + streamdeck_plus_BAR_IMAGE_PAYLOAD_SIZE - 1) / streamdeck_plus_BAR_IMAGE_PAYLOAD_SIZE
+	width := uint16(img.Width())
+	height := uint16(img.Height())
+	numMessages := (len(remaining) + barImagePayloadSize - 1) / barImagePayloadSize
 	result := make([]setBarSegmentMessage, numMessages)
 	for i := range numMessages {
 		lastMessage := false
-		payloadSize := streamdeck_plus_BAR_IMAGE_PAYLOAD_SIZE
+		payloadSize := barImagePayloadSize
 		if i == (numMessages)-1 {
 			lastMessage = true
 			payloadSize = len(remaining)
@@ -285,20 +288,28 @@ func splitBarImage(x, y int, img JpegImage) []setBarSegmentMessage {
 	return result
 }
 
-func (s *StreamDeckPlus) SetKeyImage(buttonIndex int, img JpegImage) error {
-	if img.DimX() != StreamDeckPlusDescription.ButtonDimensions.Width || img.DimY() != StreamDeckPlusDescription.ButtonDimensions.Height {
-		return IncorrectDimensionsError{
-			ExpectedDimensions: StreamDeckPlusDescription.ButtonDimensions,
-			ActualDimensions:   ScreenDimensions{Width: img.DimX(), Height: img.DimY()},
+func (s *StreamDeckPlus) SetKeyImage(buttonIndex int, img image.Image) error {
+	var err error
+	jimg, ok := img.(streamdeckmanager.JpegImage)
+	if !ok {
+		jimg, err = streamdeckmanager.NewJpegImage(img)
+		if err != nil {
+			return fmt.Errorf("failed to convert image to jpeg: %w", err)
 		}
 	}
-	messages := SplitImage(buttonIndex, img)
+	if jimg.Width() != StreamDeckPlusDescription.ButtonDimensions.Width || jimg.Height() != StreamDeckPlusDescription.ButtonDimensions.Height {
+		return streamdeckmanager.IncorrectDimensionsError{
+			ExpectedDimensions: StreamDeckPlusDescription.ButtonDimensions,
+			ActualDimensions:   streamdeckmanager.ScreenDimensions{Width: jimg.Width(), Height: jimg.Height()},
+		}
+	}
+	messages := splitImage(buttonIndex, jimg)
 	s.deviceLock.Lock()
 	defer s.deviceLock.Unlock()
 	for _, message := range messages {
 		outputReportPayload := message.EncodeBinary()
 		slog.Debug("Sending key image fragment output report", "key_index", buttonIndex, "report_size", len(outputReportPayload))
-		err := s.Device.SetOutputReport(outputReportPayload[0], outputReportPayload[1:])
+		err := s.device.SetOutputReport(outputReportPayload[0], outputReportPayload[1:])
 		if err != nil {
 			return fmt.Errorf("failed to set output report: %w", err)
 		}
@@ -306,24 +317,33 @@ func (s *StreamDeckPlus) SetKeyImage(buttonIndex int, img JpegImage) error {
 	return nil
 }
 
-func (s *StreamDeckPlus) SetBarImageSegment(startX, startY int, img JpegImage) error {
+func (s *StreamDeckPlus) SetBarImageSegment(startX, startY int, img image.Image) error {
+	var err error
+	jimg, ok := img.(streamdeckmanager.JpegImage)
+	if !ok {
+		jimg, err = streamdeckmanager.NewJpegImage(img)
+		if err != nil {
+			return fmt.Errorf("failed to convert image to jpeg: %w", err)
+		}
+	}
+
 	if startX < 0 || startY < 0 {
-		return fmt.Errorf("Invalid coords")
+		return streamdeckmanager.ErrInvalidCoords
 	}
 
-	if startX+img.DimX() > StreamDeckPlusDescription.TouchBarDimensions.Width || startY+img.DimY() > StreamDeckPlusDescription.TouchBarDimensions.Height {
-		return fmt.Errorf("Invalid coords")
+	if startX+jimg.Width() > StreamDeckPlusDescription.TouchBarDimensions.Width || startY+jimg.Height() > StreamDeckPlusDescription.TouchBarDimensions.Height {
+		return streamdeckmanager.ErrInvalidCoords
 	}
 
-	messages := splitBarImage(startX, startY, img)
+	messages := splitBarImage(startX, startY, jimg)
 	if len(messages) == 0 {
-		return fmt.Errorf("No messages to send")
+		return fmt.Errorf("no messages to send")
 	}
 	s.deviceLock.Lock()
 	defer s.deviceLock.Unlock()
 	for _, message := range messages {
 		msgBytes := message.EncodeBinary()
-		err := s.Device.SetOutputReport(msgBytes[0], msgBytes[1:])
+		err := s.device.SetOutputReport(msgBytes[0], msgBytes[1:])
 		if err != nil {
 			return fmt.Errorf("failed to set output report: %w", err)
 		}
@@ -334,50 +354,60 @@ func (s *StreamDeckPlus) SetBarImageSegment(startX, startY int, img JpegImage) e
 func (s *StreamDeckPlus) Reset() error {
 	contents := make([]byte, 31)
 	contents[0] = 0x02
-	return s.Device.SetFeatureReport(0x03, contents)
+	return s.device.SetFeatureReport(0x03, contents)
 }
 
-func (s *StreamDeckPlus) ButtonDimensions() ScreenDimensions {
+func (s *StreamDeckPlus) ButtonDimensions() streamdeckmanager.ScreenDimensions {
 	return StreamDeckPlusDescription.ButtonDimensions
 }
 
-func (s *StreamDeckPlus) BarDimensions() ScreenDimensions {
+func (s *StreamDeckPlus) BarDimensions() streamdeckmanager.ScreenDimensions {
 	return *StreamDeckPlusDescription.TouchBarDimensions
 }
+
 func (s *StreamDeckPlus) NumButtons() int {
-	return 8
+	return StreamDeckPlusDescription.NumButtons
 }
+
 func (s *StreamDeckPlus) NumDials() int {
-	return 4
+	return StreamDeckPlusDescription.NumDials
 }
+
 func (s *StreamDeckPlus) HasTouchBar() bool {
-	return true
+	return StreamDeckPlusDescription.TouchBarDimensions != nil
 }
+
 func (s *StreamDeckPlus) GetButtonStates() []bool {
 	result := make([]bool, 8)
 	copy(result, s.buttonStates[:])
 	return result
 }
+
 func (s *StreamDeckPlus) GetDialButtonStates() []bool {
 	result := make([]bool, 4)
 	copy(result, s.dialButtonStates[:])
 	return result
 }
-func (s *StreamDeckPlus) RegisterCallbacks(callbacks StreamDeckCallbacks) {
+
+func (s *StreamDeckPlus) RegisterCallbacks(callbacks streamdeckmanager.StreamDeckCallbacks) {
 	s.callbacks.Store(&callbacks)
 }
-func (s *StreamDeckPlus) GetCurrentCallbacks() StreamDeckCallbacks {
+
+func (s *StreamDeckPlus) GetCurrentCallbacks() streamdeckmanager.StreamDeckCallbacks {
 	callbacks := s.callbacks.Load()
 	if callbacks == nil {
-		return StreamDeckCallbacks{}
+		return streamdeckmanager.StreamDeckCallbacks{}
 	}
 	return *callbacks
 }
+
 func (s *StreamDeckPlus) Close() error {
 	s.Reset()
-	return s.Device.Close()
+	return s.device.Close()
 }
 
-func OpenFirstStreamDeckPlus() (StreamDeck, error) {
-	return OpenFirstOfType(StreamDeckPlusDescription)
+func OpenFirstStreamDeckPlus() (streamdeckmanager.StreamDeck, error) {
+	return OpenFirstOfType(StreamDeckPlusDeviceType)
 }
+
+var _ streamdeckmanager.StreamDeck = (*StreamDeckPlus)(nil)

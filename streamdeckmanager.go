@@ -1,9 +1,8 @@
 package streamdeckmanager
 
 import (
-	"fmt"
+	"image"
 	"log/slog"
-	"sync"
 	"sync/atomic"
 )
 
@@ -65,10 +64,36 @@ func NewButton(onPress func()) Button {
 
 // ButtonScreen represents the screen area of a Stream Deck button where images can be displayed.
 type ButtonScreen interface {
-	// Called to set the image displayed on the button's screen. The image is provided as a JpegImage.
-	SetImage(img JpegImage) error
+	// Called to set the image displayed on the button's screen. The image is provided as a image.Image.
+	SetImage(img image.Image) error
 	// GetDimensions returns the dimensions of the button screen, which can be used to ensure that images fit properly.
 	GetDimensions() ScreenDimensions
+}
+
+// SegmentedScreen represents a screen that can be updated in arbitrary segments, such as the touch bar on certain Stream Deck models.
+// It allows for setting images on specific segments of the screen rather than the entire area at once.
+type SegmentedScreen interface {
+	// SetBarImageSegment sets a portion of the touch bar's image, starting at (startX, startY) and covering the area of the provided image.Image.
+	SetBarImageSegment(startX, startY int, img image.Image) error
+	// GetDimensions returns the dimensions of the touch bar screen.
+	GetDimensions() ScreenDimensions
+}
+
+// ScreenTouchBar represents the touch bar on certain Stream Deck models, allowing for handling touch events in addition to displaying images.
+type ScreenTouchBar interface {
+	// Called when a touch contact is detected on the touch bar at coordinates (x, y).
+	HandleTouchContact(x, y int)
+
+	// HandleLongTouch is called when a long touch is detected on the touch bar at coordinates (x, y).
+	HandleLongTouch(x, y int)
+
+	// HandleTouchSwipe is called when a swipe gesture is detected on the touch
+	// bar, with the starting coordinates (xStart, yStart) and ending coordinates (xEnd, yEnd).
+	HandleTouchSwipe(xStart, yStart, xEnd, yEnd int)
+
+	// SetUnderlyingSegmentedScreen is called by the StreamDeckManager to provide the TouchBarScreen with a reference to its associated SegmentedScreen.
+	// This allows the TouchBarScreen to update specific segments of the touch bar display when needed. The TouchBarScreen should not call this method directly; it is managed by the StreamDeckManager.
+	SetUnderlyingSegmentedScreen(screen SegmentedScreen)
 }
 
 // ImageButton is a Button that also has an associated screen for displaying images.
@@ -85,7 +110,7 @@ type StreamDeckButtonScreen struct {
 	buttonIndex int
 }
 
-func (s *StreamDeckButtonScreen) SetImage(img JpegImage) error {
+func (s *StreamDeckButtonScreen) SetImage(img image.Image) error {
 	return s.streamDeck.SetKeyImage(s.buttonIndex, img)
 }
 
@@ -93,14 +118,32 @@ func (s *StreamDeckButtonScreen) GetDimensions() ScreenDimensions {
 	return s.streamDeck.ButtonDimensions()
 }
 
-type StreamDeckManager struct {
-	streamDeck       StreamDeck
-	imageButtons     []atomic.Pointer[ImageButton]
-	imageButtonsLock sync.Mutex
-	dialButtons      []atomic.Pointer[Button]
-	dials            []atomic.Pointer[Dial]
+// StreamDeckSegmentedScreen is a concrete implementation of the SegmentedScreen interface that interacts directly with the StreamDeck to set images on segments of the touch bar.
+type StreamDeckSegmentedScreen struct {
+	streamDeck StreamDeck
 }
 
+func (s *StreamDeckSegmentedScreen) SetBarImageSegment(startX, startY int, img image.Image) error {
+	return s.streamDeck.SetBarImageSegment(startX, startY, img)
+}
+
+func (s *StreamDeckSegmentedScreen) GetDimensions() ScreenDimensions {
+	return s.streamDeck.BarDimensions()
+}
+
+// StreamDeckManager provides a high-level interface for managing buttons, dials,
+// and the touch bar on a Stream Deck device. It dispatches input events to
+// registered Button, Dial, and ScreenTouchBar handlers.
+type StreamDeckManager struct {
+	streamDeck     StreamDeck
+	imageButtons   []atomic.Pointer[ImageButton]
+	dialButtons    []atomic.Pointer[Button]
+	dials          []atomic.Pointer[Dial]
+	screenTouchBar atomic.Pointer[ScreenTouchBar]
+}
+
+// NewStreamDeckManager creates a new StreamDeckManager for the given StreamDeck
+// and registers input event callbacks.
 func NewStreamDeckManager(sd StreamDeck) *StreamDeckManager {
 	numImageButtons := sd.NumButtons()
 	imageButtons := make([]atomic.Pointer[ImageButton], numImageButtons)
@@ -119,6 +162,7 @@ func NewStreamDeckManager(sd StreamDeck) *StreamDeckManager {
 	return result
 }
 
+// GetButtonScreen returns a ButtonScreen for the button at the given index.
 func (m *StreamDeckManager) GetButtonScreen(index int) ButtonScreen {
 	return &StreamDeckButtonScreen{
 		streamDeck:  m.streamDeck,
@@ -126,9 +170,11 @@ func (m *StreamDeckManager) GetButtonScreen(index int) ButtonScreen {
 	}
 }
 
+// SetImageButton assigns an ImageButton to the button slot at the given index.
+// It detaches any previously assigned button and attaches the new one's screen.
 func (m *StreamDeckManager) SetImageButton(index int, btn ImageButton) error {
 	if index < 0 || index >= len(m.imageButtons) {
-		return fmt.Errorf("index out of range")
+		return ErrIndexOutOfRange
 	}
 
 	oldBtnPtr := m.imageButtons[index].Swap(&btn)
@@ -143,26 +189,48 @@ func (m *StreamDeckManager) SetImageButton(index int, btn ImageButton) error {
 	return nil
 }
 
+// SetDial assigns a Dial handler to the dial slot at the given index.
 func (m *StreamDeckManager) SetDial(index int, dial Dial) error {
 	if index < 0 || index >= len(m.dials) {
-		return fmt.Errorf("index out of range")
+		return ErrIndexOutOfRange
 	}
 	m.dials[index].Store(&dial)
 	return nil
 }
 
+// SetDialButton assigns a Button handler to the dial button at the given index.
 func (m *StreamDeckManager) SetDialButton(index int, btn Button) error {
 	if index < 0 || index >= len(m.dialButtons) {
-		return fmt.Errorf("index out of range")
+		return ErrIndexOutOfRange
 	}
 	m.dialButtons[index].Store(&btn)
 	return nil
 }
 
+// SetScreenTouchBar assigns a ScreenTouchBar handler for touch bar events.
+// It detaches any previously assigned touch bar and provides the new one
+// with a reference to the underlying segmented screen.
+func (m *StreamDeckManager) SetScreenTouchBar(touchBar ScreenTouchBar) error {
+	oldTouchBarPtr := m.screenTouchBar.Swap(&touchBar)
+	if oldTouchBarPtr != nil {
+		oldTouchBar := *oldTouchBarPtr
+		if oldTouchBar != nil {
+			oldTouchBar.SetUnderlyingSegmentedScreen(nil)
+		}
+	}
+
+	if touchBar != nil {
+		touchBar.SetUnderlyingSegmentedScreen(&StreamDeckSegmentedScreen{streamDeck: m.streamDeck})
+	}
+	return nil
+}
+
+// NumButtons returns the number of image buttons on the Stream Deck.
 func (m *StreamDeckManager) NumButtons() int {
 	return m.streamDeck.NumButtons()
 }
 
+// NumDials returns the number of rotary dials on the Stream Deck.
 func (m *StreamDeckManager) NumDials() int {
 	return m.streamDeck.NumDials()
 }
@@ -255,7 +323,7 @@ func (m *StreamDeckManager) handleDialButtonStateChange(index int, newState bool
 	}
 }
 
-func (m *StreamDeckManager) handleDialRotation(index int, delta int8) {
+func (m *StreamDeckManager) handleDialRotation(index int, delta int) {
 	if index < 0 || index >= len(m.dials) {
 		slog.Error("Dial index out of range", "Index", index)
 		return
@@ -273,20 +341,66 @@ func (m *StreamDeckManager) handleDialRotation(index int, delta int8) {
 	dial.HandleRotation(int(delta))
 }
 
+func (m *StreamDeckManager) handleTouchContact(x, y int) {
+	touchBarPtr := m.screenTouchBar.Load()
+	if touchBarPtr == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar := *touchBarPtr
+	if touchBar == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar.HandleTouchContact(x, y)
+}
+
+func (m *StreamDeckManager) handleLongTouch(x, y int) {
+	touchBarPtr := m.screenTouchBar.Load()
+	if touchBarPtr == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar := *touchBarPtr
+	if touchBar == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar.HandleLongTouch(x, y)
+}
+
+func (m *StreamDeckManager) handleTouchSwipe(xStart, yStart, xEnd, yEnd int) {
+	touchBarPtr := m.screenTouchBar.Load()
+	if touchBarPtr == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar := *touchBarPtr
+	if touchBar == nil {
+		slog.Warn("No touch bar handler assigned yet")
+		return
+	}
+	touchBar.HandleTouchSwipe(xStart, yStart, xEnd, yEnd)
+}
 func (m *StreamDeckManager) registerCallbacks() {
 	callbacks := StreamDeckCallbacks{
 		ButtonStateChange:     m.handleButtonStateChange,
 		DialButtonStateChange: m.handleDialButtonStateChange,
 		DialRotation:          m.handleDialRotation,
+		TouchContact:          m.handleTouchContact,
+		LongTouch:             m.handleLongTouch,
+		TouchSwipe:            m.handleTouchSwipe,
 	}
 
 	m.streamDeck.RegisterCallbacks(callbacks)
 }
 
+// Done returns a channel that is closed when the underlying Stream Deck disconnects.
 func (m *StreamDeckManager) Done() <-chan struct{} {
 	return m.streamDeck.Done()
 }
 
+// Close resets and closes the underlying Stream Deck device.
 func (m *StreamDeckManager) Close() error {
 	return m.streamDeck.Close()
 }

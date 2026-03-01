@@ -1,13 +1,13 @@
-package streamdeckmanager
+package textutils
 
 import (
-	_ "embed"
 	"image"
 	"image/color"
 	"image/draw"
 	"log"
 	"log/slog"
 	"os"
+	"sync/atomic"
 
 	"github.com/walterschell/streamdeckmanager/internal/assets"
 	"golang.org/x/image/font"
@@ -25,13 +25,20 @@ func LoadFont(fontPath string) (*opentype.Font, error) {
 	return opentype.Parse(fontBytes)
 }
 
+var defaultFont atomic.Pointer[opentype.Font]
+
 // LoadDefaultFont loads the default Office Code Pro font
 func LoadDefaultFont() (*opentype.Font, error) {
+	result := defaultFont.Load()
+	if result != nil {
+		return result, nil
+	}
 	result, err := opentype.Parse(assets.DefaultFontBytes)
 	if err != nil {
 		slog.Error("Failed to parse default font", "error", err)
 		return nil, err
 	}
+	defaultFont.Store(result)
 	return result, nil
 }
 

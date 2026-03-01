@@ -4,10 +4,11 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"log/slog"
 	"sync/atomic"
 
 	"github.com/walterschell/streamdeckmanager"
+	"github.com/walterschell/streamdeckmanager/textutils"
+	"github.com/walterschell/streamdeckmanager/touchbar"
 )
 
 type textSegmentConfig struct {
@@ -60,47 +61,40 @@ func applyTextSegmentOptions(opts ...TextSegmentOption) *textSegmentConfig {
 }
 
 type TextSegment struct {
-	text string
-	x    int
-	y    int
-	w    int
-	h    int
-	cfg  *textSegmentConfig
-	sd   atomic.Value // of streamdeckmanager.StreamDeck
+	text       atomic.Pointer[string]
+	dimensions streamdeckmanager.ScreenDimensions
+	cfg        *textSegmentConfig
+	segment    *touchbar.ScreenSegment
 }
 
 // NewTextSegment creates a new TextSegment with the provided options
-func NewTextSegment(x, y, w, h int, opts ...TextSegmentOption) *TextSegment {
-	if w <= 0 || h <= 0 {
-		panic("Width and height must be positive and non-zero")
-	}
+func NewTextSegment(segment *touchbar.ScreenSegment, opts ...TextSegmentOption) *TextSegment {
+
 	cfg := applyTextSegmentOptions(opts...)
 	return &TextSegment{
-		x:   x,
-		y:   y,
-		w:   w,
-		h:   h,
-		cfg: cfg,
+		dimensions: segment.Dimensions(),
+		cfg:        cfg,
+		segment:    segment,
 	}
-}
-
-func (ts *TextSegment) BoundsAbsolute() (x0, y0, x1, y1 int) {
-	return ts.x, ts.y, ts.x + ts.w - 1, ts.y + ts.h - 1
 }
 
 func (ts *TextSegment) Image() (streamdeckmanager.JpegImage, error) {
-	slog.Debug("Rendering TextSegment", "Text", ts.text, "x", ts.x, "y", ts.y, "w", ts.w, "h", ts.h)
-	backgroundImage := image.NewRGBA(image.Rect(0, 0, ts.w, ts.h))
+	text := ts.text.Load()
+	if text == nil {
+		text = new(string)
+		*text = ""
+	}
+	backgroundImage := image.NewRGBA(ts.dimensions.Rect())
 	draw.Draw(backgroundImage, backgroundImage.Bounds(), &image.Uniform{ts.cfg.backgroundColor}, image.Point{}, draw.Src)
 
-	img, err := streamdeckmanager.RenderTextOnImage(backgroundImage,
-		ts.text,
+	img, err := textutils.RenderTextOnImage(backgroundImage,
+		*text,
 		ts.cfg.margin,
 		ts.cfg.margin,
-		ts.w-2*ts.cfg.margin,
-		ts.h-2*ts.cfg.margin,
+		ts.dimensions.Width-2*ts.cfg.margin,
+		ts.dimensions.Height-2*ts.cfg.margin,
 		ts.cfg.fontSize,
-		streamdeckmanager.DefaultFontMustLoad(),
+		textutils.DefaultFontMustLoad(),
 		ts.cfg.textColor)
 	if err != nil {
 		return nil, err
@@ -109,31 +103,11 @@ func (ts *TextSegment) Image() (streamdeckmanager.JpegImage, error) {
 	return streamdeckmanager.NewJpegImage(img)
 }
 
-func (ts *TextSegment) onUpdate() error {
-	sdp := ts.sd.Load()
-	if sdp != nil {
-		sd := sdp.(streamdeckmanager.StreamDeck)
-		if sd != nil {
-			img, err := ts.Image()
-			if err != nil {
-				return err
-			}
-			return sd.SetBarImageSegment(ts.x, ts.y, img)
-		}
-	}
-	return nil
-}
-
 func (ts *TextSegment) SetText(text string) error {
-	ts.text = text
-	ts.onUpdate()
-	return nil
-}
-
-func (ts *TextSegment) SetStreamDeck(sd streamdeckmanager.StreamDeck) error {
-	ts.sd.Store(sd)
-	if sd != nil {
-		return ts.onUpdate()
+	ts.text.Store(&text)
+	img, err := ts.Image()
+	if err != nil {
+		return err
 	}
-	return nil
+	return ts.segment.UpdateImage(img)
 }
